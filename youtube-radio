@@ -6,16 +6,22 @@ UA_ANDROID_VR='Mozilla/5.0 (Linux; Android 12; Quest 3) AppleWebKit/537.36 (KHTM
 UA_ANDROID='com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip'
 
 DEBUG=0
+QUALITY=compromise
 
 usage() {
     cat <<'EOF'
-Usage: youtube-radio [-l|--listen|-w|--watch] [-d|--debug] <youtube_url>
+Usage: youtube-radio [-l|--listen|-w|--watch] [-q|--quality LEVEL] [-d|--debug] <youtube_url>
 
 Options:
-  -l, --listen   Audio only (default)
-  -w, --watch    Video playback via mpv
-  -d, --debug    Enable debug logging to stderr
-  -h, --help     Show this help
+  -l, --listen              Audio only (default)
+  -w, --watch               Video playback via mpv
+  -q, --quality LEVEL       Stream quality (HLS only):
+                              low         Video/Audio track 2
+                              compromise  Video/Audio track 4 (default)
+                              best        Video/Audio track 6
+                              custom      Interactive track selection
+  -d, --debug               Enable debug logging to stderr
+  -h, --help                Show this help
 
 The YouTube URL must be the last argument.
 EOF
@@ -31,9 +37,162 @@ is_live_response() {
     [[ $response == *'"isLiveContent":true'* || $response == *'"isLive":true'* ]]
 }
 
+is_hls_stream_url() {
+    local stream_url=$1
+    [[ $stream_url == *'.m3u8'* || $stream_url == *hls_variant* || $stream_url == *manifest/hls* ]]
+}
+
 is_live_stream_url() {
     local stream_url=$1
     [[ $stream_url == *yt_live_broadcast* || $stream_url == *hls_variant* || $stream_url == */live/* ]]
+}
+
+quality_track_id() {
+    case "$1" in
+        low) echo 2 ;;
+        compromise) echo 4 ;;
+        best) echo 6 ;;
+        *)
+            die "unknown quality preset: $1"
+            ;;
+    esac
+}
+
+append_live_mpv_args() {
+    local mode=$1
+    local -n _out=$2
+
+    _out+=(
+        --cache=no
+        --demuxer-lavf-o=reconnect=1
+        --demuxer-lavf-o=reconnect_streamed=1
+        --demuxer-lavf-o=reconnect_delay_max=2
+        --demuxer-lavf-o=live_start_index=-3
+        --force-seekable=no
+    )
+}
+
+probe_stream_tracks() {
+    local stream_url=$1
+    local mode=$2
+    local is_live=$3
+    local -a mpv_args=(
+        --vo=null
+        --ao=null
+        --msg-level=v=v
+    )
+    local pattern='Audio --aid='
+    local line count=0
+    declare -A seen=()
+
+    [[ $mode == watch ]] && pattern='Video --vid='
+
+    if (( is_live )); then
+        append_live_mpv_args "$mode" mpv_args
+    fi
+
+    while IFS= read -r line; do
+        [[ $line != *"$pattern"* ]] && continue
+        line=$(sed 's/^[[:space:]]*(+[[:space:]]*)*//; s/^[[:space:]]*//' <<<"$line")
+        [[ -n ${seen[$line]+x} ]] && continue
+        seen[$line]=1
+        printf '%s\n' "$line"
+        count=$((count + 1))
+        ((count >= 20)) && break
+    done < <(
+        timeout 12 mpv "${mpv_args[@]}" -- "$stream_url" 2>&1 | grep --line-buffered -F "$pattern" || true
+    )
+}
+
+extract_track_id() {
+    local line=$1
+    local kind=$2
+
+    if [[ $kind == video ]]; then
+        sed -n 's/.*--vid=\([0-9]*\).*/\1/p' <<<"$line"
+    else
+        sed -n 's/.*--aid=\([0-9]*\).*/\1/p' <<<"$line"
+    fi
+}
+
+select_custom_track() {
+    local stream_url=$1
+    local mode=$2
+    local is_live=$3
+    local kind=audio
+    local -a tracks=()
+    local choice track_id line
+
+    [[ -t 0 ]] || return 1
+
+    [[ $mode == watch ]] && kind=video
+
+    echo "youtube-radio: probing available quality tracks..." >&2
+    mapfile -t tracks < <(probe_stream_tracks "$stream_url" "$mode" "$is_live")
+    ((${#tracks[@]})) || return 1
+
+    echo "Available ${kind} tracks:" >&2
+    local i=1
+    for line in "${tracks[@]}"; do
+        printf '  %d) %s\n' "$i" "$line" >&2
+        ((i++))
+    done
+
+    while true; do
+        read -rp "Select track [1-${#tracks[@]}]: " choice >&2
+        if [[ $choice =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#tracks[@]})); then
+            track_id=$(extract_track_id "${tracks[choice - 1]}" "$kind")
+            [[ -n $track_id ]] || return 1
+            echo "$track_id"
+            return 0
+        fi
+        echo "Invalid selection, try again." >&2
+    done
+}
+
+resolve_track_id() {
+    local mode=$1
+    local quality=$2
+    local stream_url=$3
+    local is_live=$4
+    local track_id=
+
+    if ! is_hls_stream_url "$stream_url"; then
+        log_debug "quality ignored: stream is not HLS"
+        return 0
+    fi
+
+    if [[ $quality == custom ]]; then
+        track_id=$(select_custom_track "$stream_url" "$mode" "$is_live") || {
+            [[ -t 0 ]] || die "custom quality requires an interactive terminal"
+            die "no tracks found for custom quality selection"
+        }
+        [[ -n $track_id ]] || die "custom quality selection failed"
+        log_debug "custom quality selected track id=${track_id}"
+    else
+        track_id=$(quality_track_id "$quality")
+        log_debug "quality=${quality} track id=${track_id}"
+    fi
+
+    printf '%s' "$track_id"
+}
+
+append_quality_mpv_args() {
+    local mode=$1
+    local quality=$2
+    local stream_url=$3
+    local is_live=$4
+    local -n _out=$5
+    local track_id
+
+    track_id=$(resolve_track_id "$mode" "$quality" "$stream_url" "$is_live")
+    [[ -n $track_id ]] || return 0
+
+    if [[ $mode == watch ]]; then
+        _out+=(--vid="$track_id" --aid="$track_id")
+    else
+        _out+=(--aid="$track_id")
+    fi
 }
 
 die() {
@@ -48,7 +207,7 @@ require_cmd() {
 
 require_cmds() {
     local cmd
-    for cmd in curl mpv grep sed; do
+    for cmd in curl mpv grep sed awk; do
         require_cmd "$cmd"
     done
 }
@@ -285,23 +444,18 @@ play_stream() {
     local mode=$1
     local stream_url=$2
     local is_live=$3
-    local -a mpv_args=()
+    local quality=$4
+    local -a mpv_args=(--volume=60)
 
     if (( is_live )); then
-        mpv_args+=(
-            --cache=no
-            --force-seekable=no
-            --demuxer-lavf-o=reconnect=1
-            --demuxer-lavf-o=reconnect_streamed=1
-            --demuxer-lavf-o=reconnect_delay_max=2
-            --demuxer-lavf-o=live_start_index=-3
-        )
-        log_debug "enabled mpv live stream options"
+        append_live_mpv_args "$mode" mpv_args
+        log_debug "enabled mpv live stream options (mode=${mode})"
     fi
+
+    append_quality_mpv_args "$mode" "$quality" "$stream_url" "$is_live" mpv_args
 
     if [[ $mode == listen ]]; then
         mpv_args+=(--no-video)
-        [[ $DEBUG -eq 0 ]] && mpv_args+=(--really-quiet)
     fi
 
     log_debug "exec mpv ${mpv_args[*]} -- <stream>"
@@ -346,6 +500,14 @@ main() {
                 DEBUG=1
                 shift
                 ;;
+            -q | --quality)
+                [[ $# -ge 2 ]] || die "option $1 requires an argument"
+                case "$2" in
+                    low | compromise | best | custom) QUALITY=$2 ;;
+                    *) die "invalid quality: $2 (expected low, compromise, best, or custom)" ;;
+                esac
+                shift 2
+                ;;
             -h | --help)
                 usage
                 exit 0
@@ -363,7 +525,7 @@ main() {
     url=$1
     [[ -n $url ]] || die "missing YouTube URL"
 
-    log_debug "mode=${mode} url=${url}"
+    log_debug "mode=${mode} quality=${QUALITY} url=${url}"
 
     local video_id page api_key response resolve_out stream_url is_live
     video_id=$(extract_video_id "$url") || die "invalid YouTube URL: $url"
@@ -376,7 +538,7 @@ main() {
     is_live=$(printf '%s' "$resolve_out" | head -1)
     stream_url=$(printf '%s' "$resolve_out" | tail -1)
 
-    play_stream "$mode" "$stream_url" "$is_live"
+    play_stream "$mode" "$stream_url" "$is_live" "$QUALITY"
 }
 
 main "$@"
