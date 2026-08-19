@@ -23,7 +23,17 @@ EOF
 
 log_debug() {
     [[ $DEBUG -eq 1 ]] || return 0
-    echo "youtube-radio: [debug] $*" >&2
+    printf 'youtube-radio: [debug] %s\n' "$*" >&2
+}
+
+is_live_response() {
+    local response=$1
+    [[ $response == *'"isLiveContent":true'* || $response == *'"isLive":true'* ]]
+}
+
+is_live_stream_url() {
+    local stream_url=$1
+    [[ $stream_url == *yt_live_broadcast* || $stream_url == *hls_variant* || $stream_url == */live/* ]]
 }
 
 die() {
@@ -229,13 +239,24 @@ pick_video_url() {
 resolve_stream_url() {
     local mode=$1
     local response=$2
-    local stream_url
+    local stream_url=
+    local is_live=0
+
+    if is_live_response "$response"; then
+        is_live=1
+        log_debug "detected live stream"
+    fi
 
     if [[ $mode == listen ]]; then
-        stream_url=$(pick_audio_url "$response" || true)
-        if [[ -n $stream_url ]]; then
-            log_debug "selected audio stream URL"
-        else
+        if (( is_live )); then
+            stream_url=$(pick_hls_url "$response" || true)
+            [[ -n $stream_url ]] && log_debug "selected HLS stream for live listen"
+        fi
+        if [[ -z $stream_url ]]; then
+            stream_url=$(pick_audio_url "$response" || true)
+            [[ -n $stream_url ]] && log_debug "selected audio stream URL"
+        fi
+        if [[ -z $stream_url ]]; then
             log_debug "audio stream not found, falling back to HLS"
             stream_url=$(pick_hls_url "$response" || true)
         fi
@@ -245,25 +266,46 @@ resolve_stream_url() {
     fi
 
     [[ -n $stream_url ]] || die "stream URL not found"
-    log_debug "stream URL: ${stream_url}"
+
+    if [[ $is_live -eq 0 ]] && is_live_stream_url "$stream_url"; then
+        is_live=1
+        log_debug "detected live stream from URL"
+    fi
+
+    log_debug "stream URL (${#stream_url} chars, live=$([[ $is_live -eq 1 ]] && echo yes || echo no))"
+    if [[ $DEBUG -eq 1 ]]; then
+        printf 'youtube-radio: [debug] stream URL: %s\n' "$stream_url" >&2
+    fi
+
+    printf '%s\n' "$is_live"
     printf '%s' "$stream_url"
 }
 
 play_stream() {
     local mode=$1
     local stream_url=$2
+    local is_live=$3
+    local -a mpv_args=()
+
+    if (( is_live )); then
+        mpv_args+=(
+            --cache=no
+            --force-seekable=no
+            --demuxer-lavf-o=reconnect=1
+            --demuxer-lavf-o=reconnect_streamed=1
+            --demuxer-lavf-o=reconnect_delay_max=2
+            --demuxer-lavf-o=live_start_index=-3
+        )
+        log_debug "enabled mpv live stream options"
+    fi
 
     if [[ $mode == listen ]]; then
-        if [[ $DEBUG -eq 1 ]]; then
-            log_debug "exec mpv --no-video -- ${stream_url}"
-            exec mpv --no-video -- "$stream_url"
-        else
-            exec mpv --no-video --really-quiet -- "$stream_url"
-        fi
-    else
-        log_debug "exec mpv -- ${stream_url}"
-        exec mpv -- "$stream_url"
+        mpv_args+=(--no-video)
+        [[ $DEBUG -eq 0 ]] && mpv_args+=(--really-quiet)
     fi
+
+    log_debug "exec mpv ${mpv_args[*]} -- <stream>"
+    exec mpv "${mpv_args[@]}" -- "$stream_url"
 }
 
 main() {
@@ -323,16 +365,18 @@ main() {
 
     log_debug "mode=${mode} url=${url}"
 
-    local video_id page api_key response stream_url
+    local video_id page api_key response resolve_out stream_url is_live
     video_id=$(extract_video_id "$url") || die "invalid YouTube URL: $url"
     log_debug "video_id=${video_id}"
 
     page=$(fetch_watch_page "$video_id")
     api_key=$(extract_innertube_key "$page")
     response=$(fetch_player_response "$api_key" "$video_id")
-    stream_url=$(resolve_stream_url "$mode" "$response")
+    resolve_out=$(resolve_stream_url "$mode" "$response")
+    is_live=$(printf '%s' "$resolve_out" | head -1)
+    stream_url=$(printf '%s' "$resolve_out" | tail -1)
 
-    play_stream "$mode" "$stream_url"
+    play_stream "$mode" "$stream_url" "$is_live"
 }
 
 main "$@"
