@@ -9,13 +9,13 @@ DEBUG=0
 
 usage() {
     cat <<'EOF'
-Usage: youtube-radio [-listen|-watch] [--debug] <youtube_url>
+Usage: youtube-radio [-l|--listen|-w|--watch] [-d|--debug] <youtube_url>
 
 Options:
-  -listen    Audio only (default)
-  -watch     Video playback via mpv
-  --debug    Enable debug logging to stderr
-  -h, --help  Show this help
+  -l, --listen   Audio only (default)
+  -w, --watch    Video playback via mpv
+  -d, --debug    Enable debug logging to stderr
+  -h, --help     Show this help
 
 The YouTube URL must be the last argument.
 EOF
@@ -332,17 +332,17 @@ main() {
 
     while (($# > 1)); do
         case "$1" in
-            -listen)
+            -l | --listen)
                 mode=listen
                 listen_set=1
                 shift
                 ;;
-            -watch)
+            -w | --watch)
                 mode=watch
                 watch_set=1
                 shift
                 ;;
-            --debug)
+            -d | --debug)
                 DEBUG=1
                 shift
                 ;;
@@ -357,7 +357,7 @@ main() {
     done
 
     if ((listen_set && watch_set)); then
-        die "options -listen and -watch are mutually exclusive"
+        die "options --listen and --watch are mutually exclusive"
     fi
 
     url=$1
