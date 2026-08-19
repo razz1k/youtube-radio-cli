@@ -58,6 +58,21 @@ quality_track_id() {
     esac
 }
 
+append_mpv_http_headers() {
+    local -n _out=$1
+    local video_id=${2:-}
+    local referer=https://www.youtube.com/
+
+    [[ -n $video_id ]] && referer="https://www.youtube.com/watch?v=${video_id}"
+
+    _out+=(
+        --user-agent="$UA_BROWSER"
+        --referrer="$referer"
+        --http-header-fields='Origin: https://www.youtube.com'
+        --ytdl=no
+    )
+}
+
 append_live_mpv_args() {
     local mode=$1
     local -n _out=$2
@@ -72,10 +87,23 @@ append_live_mpv_args() {
     )
 }
 
+append_vod_mpv_args() {
+    local -n _out=$1
+
+    _out+=(
+        --cache=yes
+        --cache-secs=30
+        --demuxer-readahead-secs=30
+        --demuxer-max-back-bytes=30M
+        --demuxer-seekable-cache=yes
+    )
+}
+
 probe_stream_tracks() {
     local stream_url=$1
     local mode=$2
     local is_live=$3
+    local video_id=${4:-}
     local -a mpv_args=(
         --vo=null
         --ao=null
@@ -86,6 +114,8 @@ probe_stream_tracks() {
     declare -A seen=()
 
     [[ $mode == watch ]] && pattern='Video --vid='
+
+    append_mpv_http_headers mpv_args "$video_id"
 
     if (( is_live )); then
         append_live_mpv_args "$mode" mpv_args
@@ -119,6 +149,7 @@ select_custom_track() {
     local stream_url=$1
     local mode=$2
     local is_live=$3
+    local video_id=${4:-}
     local kind=audio
     local -a tracks=()
     local choice track_id line
@@ -128,7 +159,7 @@ select_custom_track() {
     [[ $mode == watch ]] && kind=video
 
     echo "youtube-radio: probing available quality tracks..." >&2
-    mapfile -t tracks < <(probe_stream_tracks "$stream_url" "$mode" "$is_live")
+    mapfile -t tracks < <(probe_stream_tracks "$stream_url" "$mode" "$is_live" "$video_id")
     ((${#tracks[@]})) || return 1
 
     echo "Available ${kind} tracks:" >&2
@@ -155,6 +186,7 @@ resolve_track_id() {
     local quality=$2
     local stream_url=$3
     local is_live=$4
+    local video_id=${5:-}
     local track_id=
 
     if ! is_hls_stream_url "$stream_url"; then
@@ -163,7 +195,7 @@ resolve_track_id() {
     fi
 
     if [[ $quality == custom ]]; then
-        track_id=$(select_custom_track "$stream_url" "$mode" "$is_live") || {
+        track_id=$(select_custom_track "$stream_url" "$mode" "$is_live" "$video_id") || {
             [[ -t 0 ]] || die "custom quality requires an interactive terminal"
             die "no tracks found for custom quality selection"
         }
@@ -182,10 +214,11 @@ append_quality_mpv_args() {
     local quality=$2
     local stream_url=$3
     local is_live=$4
-    local -n _out=$5
+    local video_id=${5:-}
+    local -n _out=$6
     local track_id
 
-    track_id=$(resolve_track_id "$mode" "$quality" "$stream_url" "$is_live")
+    track_id=$(resolve_track_id "$mode" "$quality" "$stream_url" "$is_live" "$video_id")
     [[ -n $track_id ]] || return 0
 
     if [[ $mode == watch ]]; then
@@ -268,6 +301,25 @@ extract_playability_reason() {
     if [[ -n $reason ]]; then
         json_unescape_url <<<"$reason"
     fi
+}
+
+json_unescape_text() {
+    sed 's/\\u0026/\&/g; s/\\\//\//g; s/\\"/"/g; s/\\n/\n/g; s/\\r/\r/g; s/\\t/\t/g'
+}
+
+extract_video_title() {
+    local response=$1
+    local title
+
+    title=$(
+        printf '%s' "$response" \
+            | sed -n '/"videoDetails"/,/streamingData/p' \
+            | grep -o '"title"[[:space:]]*:[[:space:]]*"[^"]*"' \
+            | head -1 \
+            | sed -E 's/.*"title"[[:space:]]*:[[:space:]]*"([^"]*)".*/\1/'
+    )
+    [[ -n $title ]] || return 1
+    json_unescape_text <<<"$title"
 }
 
 innertube_player() {
@@ -382,13 +434,46 @@ pick_audio_url() {
     pick_format_url "$1" 'audio/' 'bitrate'
 }
 
+pick_progressive_video_url() {
+    local response=$1
+    local chunk url height best_url best_height=0 value
+
+    while IFS= read -r chunk; do
+        [[ $chunk == *'"mimeType":"video/'* ]] || continue
+        [[ $chunk == *'"audioQuality"'* ]] || continue
+        [[ $chunk == *'"url":"https://'* ]] || continue
+
+        url=$(printf '%s' "$chunk" | grep -o '"url":"https:[^"]*"' | head -1 | sed 's/"url":"\([^"]*\)"/\1/')
+        [[ -n $url ]] || continue
+        url=$(json_unescape_url <<<"$url")
+
+        value=$(printf '%s' "$chunk" | grep -o '"height":[0-9]*' | head -1 | sed 's/"height"://')
+        height=${value:-0}
+
+        if (( height >= best_height )); then
+            best_height=$height
+            best_url=$url
+        fi
+    done < <(printf '%s' "$response" | sed 's/{"itag":/\n{"itag":/g')
+
+    [[ -n $best_url ]] || return 1
+    log_debug "selected progressive video URL (height=${best_height})"
+    printf '%s' "$best_url"
+}
+
 pick_video_url() {
     local response=$1
-    local hls_url
+    local hls_url url
 
     hls_url=$(pick_hls_url "$response" || true)
     if [[ -n $hls_url ]]; then
         printf '%s' "$hls_url"
+        return 0
+    fi
+
+    url=$(pick_progressive_video_url "$response" || true)
+    if [[ -n $url ]]; then
+        printf '%s' "$url"
         return 0
     fi
 
@@ -445,14 +530,26 @@ play_stream() {
     local stream_url=$2
     local is_live=$3
     local quality=$4
+    local video_id=${5:-}
+    local video_title=${6:-}
     local -a mpv_args=(--volume=60)
+
+    append_mpv_http_headers mpv_args "$video_id"
 
     if (( is_live )); then
         append_live_mpv_args "$mode" mpv_args
         log_debug "enabled mpv live stream options (mode=${mode})"
+    else
+        append_vod_mpv_args mpv_args
+        log_debug "enabled mpv VOD buffer limits (30s forward, ~30s back)"
     fi
 
-    append_quality_mpv_args "$mode" "$quality" "$stream_url" "$is_live" mpv_args
+    append_quality_mpv_args "$mode" "$quality" "$stream_url" "$is_live" "$video_id" mpv_args
+
+    if [[ $mode == watch ]]; then
+        [[ -n $video_title ]] && mpv_args+=(--title="$video_title")
+        log_debug "window title=${video_title:-unset}"
+    fi
 
     if [[ $mode == listen ]]; then
         mpv_args+=(--no-video)
@@ -527,18 +624,21 @@ main() {
 
     log_debug "mode=${mode} quality=${QUALITY} url=${url}"
 
-    local video_id page api_key response resolve_out stream_url is_live
+    local video_id page api_key response resolve_out stream_url is_live video_title=
     video_id=$(extract_video_id "$url") || die "invalid YouTube URL: $url"
     log_debug "video_id=${video_id}"
 
     page=$(fetch_watch_page "$video_id")
     api_key=$(extract_innertube_key "$page")
     response=$(fetch_player_response "$api_key" "$video_id")
+    if [[ $mode == watch ]]; then
+        video_title=$(extract_video_title "$response" || true)
+    fi
     resolve_out=$(resolve_stream_url "$mode" "$response")
     is_live=$(printf '%s' "$resolve_out" | head -1)
     stream_url=$(printf '%s' "$resolve_out" | tail -1)
 
-    play_stream "$mode" "$stream_url" "$is_live" "$QUALITY"
+    play_stream "$mode" "$stream_url" "$is_live" "$QUALITY" "$video_id" "$video_title"
 }
 
 main "$@"
