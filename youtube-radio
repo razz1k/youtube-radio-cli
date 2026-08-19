@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+UA_BROWSER='Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:135.0) Gecko/20100101 Firefox/135.0'
+UA_ANDROID_VR='Mozilla/5.0 (Linux; Android 12; Quest 3) AppleWebKit/537.36 (KHTML, like Gecko) OculusBrowser/7.0.0.23.235.498753673 SamsungBrowser/4.0 Chrome/115.0.5790.166 VR Safari/537.36'
+UA_ANDROID='com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip'
+
+DEBUG=0
+
+usage() {
+    cat <<'EOF'
+Usage: youtube-radio [-listen|-watch] [--debug] <youtube_url>
+
+Options:
+  -listen    Audio only (default)
+  -watch     Video playback via mpv
+  --debug    Enable debug logging to stderr
+  -h, --help  Show this help
+
+The YouTube URL must be the last argument.
+EOF
+}
+
+log_debug() {
+    [[ $DEBUG -eq 1 ]] || return 0
+    echo "youtube-radio: [debug] $*" >&2
+}
+
+die() {
+    echo "youtube-radio: $*" >&2
+    exit 1
+}
+
+require_cmd() {
+    local cmd=$1
+    command -v "$cmd" >/dev/null 2>&1 || die "missing required command: $cmd"
+}
+
+require_cmds() {
+    local cmd
+    for cmd in curl mpv grep sed; do
+        require_cmd "$cmd"
+    done
+}
+
+json_unescape_url() {
+    sed 's/\\u0026/\&/g; s/\\\//\//g'
+}
+
+extract_video_id() {
+    local input=$1
+
+    if [[ $input =~ ^[a-zA-Z0-9_-]{11}$ ]]; then
+        echo "$input"
+        return 0
+    fi
+
+    if [[ $input =~ (youtu\.be/|youtube\.com/watch\?.*v=|youtube\.com/live/|youtube\.com/embed/|youtube\.com/v/)([a-zA-Z0-9_-]{11}) ]]; then
+        echo "${BASH_REMATCH[2]}"
+        return 0
+    fi
+
+    return 1
+}
+
+fetch_watch_page() {
+    local video_id=$1
+    local page
+
+    log_debug "fetching watch page for video_id=${video_id}"
+    page=$(curl -fsSL \
+        -A "$UA_BROWSER" \
+        -H 'Accept-Language: en-US,en;q=0.9' \
+        "https://www.youtube.com/watch?v=${video_id}")
+    log_debug "watch page fetched (${#page} bytes)"
+    printf '%s' "$page"
+}
+
+extract_innertube_key() {
+    local page=$1
+    local key
+
+    key=$(printf '%s' "$page" | grep -o '"INNERTUBE_API_KEY":"[^"]*"' | head -1 | sed 's/.*:"\([^"]*\)"/\1/')
+    [[ -n $key ]] || die "failed to extract INNERTUBE_API_KEY"
+    log_debug "extracted INNERTUBE_API_KEY (${#key} chars)"
+    echo "$key"
+}
+
+extract_playability_status() {
+    local response=$1
+    printf '%s' "$response" | grep -o '"status":"[^"]*"' | head -1 | sed 's/"status":"\([^"]*\)"/\1/'
+}
+
+extract_playability_reason() {
+    local response=$1
+    local reason
+
+    reason=$(printf '%s' "$response" | grep -o '"reason":"[^"]*"' | head -1 | sed 's/"reason":"\([^"]*\)"/\1/')
+    if [[ -n $reason ]]; then
+        json_unescape_url <<<"$reason"
+    fi
+}
+
+innertube_player() {
+    local api_key=$1
+    local video_id=$2
+    local client_name=$3
+    local client_version=$4
+    local user_agent=$5
+    local payload
+
+    payload=$(printf '{"context":{"client":{"clientName":"%s","clientVersion":"%s","hl":"en","gl":"US"}},"videoId":"%s"}' \
+        "$client_name" "$client_version" "$video_id")
+
+    log_debug "innertube request: client=${client_name} version=${client_version} video_id=${video_id}"
+
+    curl -fsSL \
+        -A "$user_agent" \
+        -H 'Content-Type: application/json' \
+        -X POST \
+        "https://www.youtube.com/youtubei/v1/player?key=${api_key}&prettyPrint=false" \
+        -d "$payload"
+}
+
+try_player_client() {
+    local api_key=$1
+    local video_id=$2
+    local client_name=$3
+    local client_version=$4
+    local user_agent=$5
+    local response status
+
+    response=$(innertube_player "$api_key" "$video_id" "$client_name" "$client_version" "$user_agent")
+    status=$(extract_playability_status "$response")
+
+    log_debug "innertube response: client=${client_name} status=${status:-unknown} size=${#response} bytes has_streaming_data=$([[ $response == *'"streamingData"'* ]] && echo yes || echo no)"
+
+    if [[ $status == OK && $response == *'"streamingData"'* ]]; then
+        printf '%s' "$response"
+        return 0
+    fi
+
+    printf '%s' "$response"
+    return 1
+}
+
+fetch_player_response() {
+    local api_key=$1
+    local video_id=$2
+    local response status reason
+
+    if response=$(try_player_client "$api_key" "$video_id" 'ANDROID' '20.10.38' "$UA_ANDROID"); then
+        log_debug "using innertube client: ANDROID"
+        printf '%s' "$response"
+        return 0
+    fi
+    reason=$(extract_playability_reason "$response")
+    log_debug "ANDROID client failed: ${reason:-status $(extract_playability_status "$response")}"
+
+    if response=$(try_player_client "$api_key" "$video_id" 'ANDROID_VR' '1.57.29' "$UA_ANDROID_VR"); then
+        log_debug "using innertube client: ANDROID_VR"
+        printf '%s' "$response"
+        return 0
+    fi
+    reason=${reason:-$(extract_playability_reason "$response")}
+    log_debug "ANDROID_VR client failed: ${reason:-status $(extract_playability_status "$response")}"
+
+    status=$(extract_playability_status "$response")
+    [[ -n $reason ]] && die "video unavailable: $reason"
+    die "video unavailable: playability status is ${status:-unknown}"
+}
+
+pick_hls_url() {
+    local response=$1
+    local url
+
+    url=$(printf '%s' "$response" | grep -o '"hlsManifestUrl":"[^"]*"' | head -1 | sed 's/"hlsManifestUrl":"\([^"]*\)"/\1/')
+    [[ -n $url ]] || return 1
+    json_unescape_url <<<"$url"
+}
+
+pick_format_url() {
+    local response=$1
+    local mime_prefix=$2
+    local metric_key=$3
+    local chunk url metric best_url best_metric value
+
+    best_url=
+    best_metric=0
+
+    while IFS= read -r chunk; do
+        [[ $chunk == *"\"mimeType\":\"${mime_prefix}"* ]] || continue
+        [[ $chunk == *'"url":"https://'* ]] || continue
+
+        url=$(printf '%s' "$chunk" | grep -o '"url":"https:[^"]*"' | head -1 | sed 's/"url":"\([^"]*\)"/\1/')
+        [[ -n $url ]] || continue
+        url=$(json_unescape_url <<<"$url")
+
+        value=$(printf '%s' "$chunk" | grep -o "\"${metric_key}\":[0-9]*" | head -1 | sed "s/\"${metric_key}\"://")
+        metric=${value:-0}
+
+        if (( metric >= best_metric )); then
+            best_metric=$metric
+            best_url=$url
+        fi
+    done < <(printf '%s' "$response" | sed 's/{"itag":/\n{"itag":/g')
+
+    [[ -n $best_url ]] || return 1
+    printf '%s' "$best_url"
+}
+
+pick_audio_url() {
+    pick_format_url "$1" 'audio/' 'bitrate'
+}
+
+pick_video_url() {
+    local response=$1
+    local hls_url
+
+    hls_url=$(pick_hls_url "$response" || true)
+    if [[ -n $hls_url ]]; then
+        printf '%s' "$hls_url"
+        return 0
+    fi
+
+    pick_format_url "$response" 'video/' 'height'
+}
+
+resolve_stream_url() {
+    local mode=$1
+    local response=$2
+    local stream_url
+
+    if [[ $mode == listen ]]; then
+        stream_url=$(pick_audio_url "$response" || true)
+        if [[ -n $stream_url ]]; then
+            log_debug "selected audio stream URL"
+        else
+            log_debug "audio stream not found, falling back to HLS"
+            stream_url=$(pick_hls_url "$response" || true)
+        fi
+    else
+        stream_url=$(pick_video_url "$response" || true)
+        log_debug "selected video stream URL"
+    fi
+
+    [[ -n $stream_url ]] || die "stream URL not found"
+    log_debug "stream URL: ${stream_url}"
+    printf '%s' "$stream_url"
+}
+
+play_stream() {
+    local mode=$1
+    local stream_url=$2
+
+    if [[ $mode == listen ]]; then
+        if [[ $DEBUG -eq 1 ]]; then
+            log_debug "exec mpv --no-video -- ${stream_url}"
+            exec mpv --no-video -- "$stream_url"
+        else
+            exec mpv --no-video --really-quiet -- "$stream_url"
+        fi
+    else
+        log_debug "exec mpv -- ${stream_url}"
+        exec mpv -- "$stream_url"
+    fi
+}
+
+main() {
+    local mode=listen
+    local listen_set=0
+    local watch_set=0
+    local url=
+
+    require_cmds
+
+    if (($# == 0)); then
+        usage >&2
+        exit 1
+    fi
+
+    if (($# == 1)); then
+        case "$1" in
+            -h | --help)
+                usage
+                exit 0
+                ;;
+        esac
+    fi
+
+    while (($# > 1)); do
+        case "$1" in
+            -listen)
+                mode=listen
+                listen_set=1
+                shift
+                ;;
+            -watch)
+                mode=watch
+                watch_set=1
+                shift
+                ;;
+            --debug)
+                DEBUG=1
+                shift
+                ;;
+            -h | --help)
+                usage
+                exit 0
+                ;;
+            *)
+                die "unknown option: $1"
+                ;;
+        esac
+    done
+
+    if ((listen_set && watch_set)); then
+        die "options -listen and -watch are mutually exclusive"
+    fi
+
+    url=$1
+    [[ -n $url ]] || die "missing YouTube URL"
+
+    log_debug "mode=${mode} url=${url}"
+
+    local video_id page api_key response stream_url
+    video_id=$(extract_video_id "$url") || die "invalid YouTube URL: $url"
+    log_debug "video_id=${video_id}"
+
+    page=$(fetch_watch_page "$video_id")
+    api_key=$(extract_innertube_key "$page")
+    response=$(fetch_player_response "$api_key" "$video_id")
+    stream_url=$(resolve_stream_url "$mode" "$response")
+
+    play_stream "$mode" "$stream_url"
+}
+
+main "$@"
